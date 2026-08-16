@@ -61,64 +61,12 @@ def run_demo():
     Generate synthetic demo events to populate the dashboard without real video.
     Useful for testing the pipeline end-to-end.
     """
-    import uuid
-    from datetime import datetime, timezone, timedelta
-    from src.reports.database import init_db
-    from src.reports.report_generator import generate_report
-    from src.escalation.escalation_pipeline import escalate
-    from config.policy_rules import COMPLIANCE_RULES, CLASS_ID_TO_RULE
-    from src.severity.severity_matrix import assign_severity_by_class_id
+    from src.demo_data import generate_demo_events
 
-    init_db()
     print("[Demo] Generating synthetic violation events...")
-
-    demo_events = [
-        # CRITICAL: Walkway violation
-        dict(class_id=0, clip_id="demo_clip_001", confidence=0.87, frame_number=45, zone="Zone-1"),
-        dict(class_id=0, clip_id="demo_clip_002", confidence=0.72, frame_number=120, zone="Zone-2"),
-        dict(class_id=0, clip_id="demo_clip_003", confidence=0.91, frame_number=200, zone="Zone-1"),
-        # HIGH: Unauthorized intervention
-        dict(class_id=1, clip_id="demo_clip_004", confidence=0.68, frame_number=80, zone="Zone-2"),
-        dict(class_id=1, clip_id="demo_clip_005", confidence=0.55, frame_number=300, zone="Zone-1"),
-        # MEDIUM: Open panel
-        dict(class_id=2, clip_id="demo_clip_006", confidence=0.79, frame_number=15, zone="Zone-3"),
-        dict(class_id=2, clip_id="demo_clip_007", confidence=0.82, frame_number=60, zone="Zone-3"),
-        # HIGH: Forklift overload
-        dict(class_id=3, clip_id="demo_clip_008", confidence=0.61, frame_number=250, zone="Zone-2"),
-        dict(class_id=3, clip_id="demo_clip_009", confidence=0.74, frame_number=180, zone="Zone-2"),
-    ]
-
-    for i, demo in enumerate(demo_events):
-        class_id = demo["class_id"]
-        rule_key = CLASS_ID_TO_RULE[class_id]
-        rule = COMPLIANCE_RULES[rule_key]
-
-        sev = assign_severity_by_class_id(class_id, context={"confidence": demo["confidence"]})
-
-        description = (
-            f"[DEMO] {rule['behavior_class']} detected in {demo['clip_id']}. "
-            f"{rule['observable_indicator']}. "
-            f"Confidence: {demo['confidence']:.0%}."
-        )
-
-        event = {
-            "event_id": str(uuid.uuid4()),
-            "class_id": class_id,
-            "behavior_class": rule["behavior_class"],
-            "policy_rule_ref": rule["policy_section"],
-            "event_description": description,
-            "severity": sev["severity"],
-            "escalation_action": sev["escalation_action"],
-            "clip_id": demo["clip_id"],
-            "zone": demo["zone"],
-            "confidence": demo["confidence"],
-            "frame_number": demo["frame_number"],
-            "frame_path": "",
-        }
-
-        report = generate_report(**{k: v for k, v in event.items() if k != "event_id" and k != "class_id"})
-        escalate(event)
-        print(f"  [{sev['severity']:8s}] {rule['behavior_class']} -- {demo['clip_id']}")
+    demo_events = generate_demo_events()
+    for event in demo_events:
+        print(f"  [{event['severity']:8s}] {event['behavior_class']} -- {event['clip_id']}")
 
     print(f"\n[Demo] [OK] {len(demo_events)} demo events generated.")
     print("[Demo] Launch dashboard to view: python main.py --mode dashboard")

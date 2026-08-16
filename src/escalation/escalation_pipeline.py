@@ -20,9 +20,9 @@ sys.path.insert(0, str(ROOT))
 from config.policy_rules import ESCALATION_ROUTING, SEVERITY_COLORS
 
 
-# ── In-process pub/sub alert queue ──────────────────────────────────────────
-# Dashboard reads from this queue to render real-time alerts.
-# Thread-safe deque; max 100 unread alerts.
+# ── Optional in-process subscribers ─────────────────────────────────────────
+# SQLite is the durable cross-process source used by the dashboard. This queue
+# remains available only for callers embedded in the detector process.
 
 _alert_queue: deque[dict] = deque(maxlen=100)
 _alert_lock = threading.Lock()
