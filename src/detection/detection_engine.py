@@ -48,10 +48,14 @@ def load_yolo_model(weights_path: str | None = None):
         from ultralytics import YOLO
         if weights_path and Path(weights_path).exists():
             print(f"[Detection] Loading custom weights: {weights_path}")
-            return YOLO(weights_path)
+            model = YOLO(weights_path)
+            model._compliance_model = True
+            return model
         else:
             print("[Detection] Loading YOLOv8n (COCO pre-trained)")
-            return YOLO("yolov8n.pt")
+            model = YOLO("yolov8n.pt")
+            model._compliance_model = False
+            return model
     except Exception as e:
         print(f"[Detection] YOLO load failed: {e}")
         return None
@@ -91,9 +95,7 @@ def detect_frame_yolo(model, frame: np.ndarray, clip_id: str, frame_idx: int) ->
         # Uses COCO label names + spatial heuristics as proxies.
 
         person_boxes = [d for d in detected_labels if d["label"] == "person"]
-        forklift_boxes = [d for d in detected_labels if d["label"] in ("forklift", "truck", "car")]
-
-        h, w = frame.shape[:2]
+        _, w = frame.shape[:2]
 
         # Class 0 — Walkway violation: person in non-walkway zone
         # Heuristic: persons in left/right 20% of frame (outside center walkway)
@@ -124,19 +126,6 @@ def detect_frame_yolo(model, frame: np.ndarray, clip_id: str, frame_idx: int) ->
                         f"Observable indicator: panel cover open state. Policy Section 5.2.2."
                     ),
                     frame=frame, bbox=d["bbox"],
-                ))
-
-        # Class 3 — Forklift overload: forklift detected with high load
-        for f in forklift_boxes:
-            if f["conf"] > 0.5:
-                violations.append(_make_violation(
-                    class_id=3, conf=f["conf"] * 0.7,  # uncertain without block count
-                    clip_id=clip_id, frame_idx=frame_idx,
-                    description=(
-                        f"Forklift detected. Unable to confirm exact block count from COCO model — "
-                        f"flagging for review. Observable indicator: block count on forks."
-                    ),
-                    frame=frame, bbox=f["bbox"],
                 ))
 
     return violations
@@ -233,7 +222,11 @@ def detect_frame_dataset_model(model, frame: np.ndarray, clip_id: str, frame_idx
             x1, y1, x2, y2 = [int(c) for c in box.xyxy[0]]
 
             # Map dataset labels to compliance class IDs
-            compliance_class = _map_dataset_label_to_class(label, cls_id)
+            compliance_class = _map_dataset_label_to_class(
+                label,
+                cls_id,
+                allow_numeric_classes=getattr(model, "_compliance_model", False),
+            )
             if compliance_class is None:
                 continue  # safe behavior — no violation
 
@@ -258,32 +251,33 @@ def detect_frame_dataset_model(model, frame: np.ndarray, clip_id: str, frame_idx
     return violations
 
 
-def _map_dataset_label_to_class(label: str, cls_id: int) -> int | None:
+def _map_dataset_label_to_class(
+    label: str,
+    cls_id: int,
+    *,
+    allow_numeric_classes: bool = False,
+) -> int | None:
     """
     Map dataset label string to compliance class ID (0-3), or None if safe.
     Adjust this mapping after inspecting the actual Kaggle dataset labels.
     """
-    UNSAFE_KEYWORDS = {
-        "walkway_violation": 0,
-        "safe_walkway_violation": 0,
-        "violation": 0,
-        "unauthorized": 1,
-        "unauthorized_intervention": 1,
-        "intervention": 1,
-        "open_panel": 2,
-        "opened_panel": 2,
-        "panel_open": 2,
-        "overload": 3,
-        "forklift_overload": 3,
-        "carrying_overload": 3,
+    normalized = label.strip().lower().replace("-", "_").replace(" ", "_")
+    if normalized.startswith(("safe_", "authorized_", "closed_")):
+        return None
+
+    unsafe_aliases = {
+        0: {"walkway_violation", "outside_walkway", "unsafe_walkway"},
+        1: {"unauthorized", "unauthorized_intervention", "unsafe_intervention"},
+        2: {"open_panel", "opened_panel", "panel_open", "opened_panel_cover"},
+        3: {"overload", "forklift_overload", "carrying_overload"},
     }
 
-    for keyword, class_id in UNSAFE_KEYWORDS.items():
-        if keyword in label:
+    for class_id, aliases in unsafe_aliases.items():
+        if normalized in aliases:
             return class_id
 
     # If label is a raw integer from a 4-class dataset (unsafe classes only)
-    if cls_id in (0, 1, 2, 3) and "safe" not in label:
+    if allow_numeric_classes and cls_id in (0, 1, 2, 3):
         return cls_id
 
     return None  # safe behavior
@@ -328,8 +322,9 @@ def process_clip(
             violations = []
 
             if model is not None:
-                violations = detect_frame_dataset_model(model, frame, clip_id, frame_idx)
-                if not violations:
+                if getattr(model, "_compliance_model", False):
+                    violations = detect_frame_dataset_model(model, frame, clip_id, frame_idx)
+                else:
                     violations = detect_frame_yolo(model, frame, clip_id, frame_idx)
 
             if not violations and use_clip_fallback:

@@ -23,7 +23,6 @@ sys.path.insert(0, str(ROOT))
 from config.policy_rules import SEVERITY_COLORS, COMPLIANCE_RULES
 from src.reports.database import get_all_events, init_db
 from src.reports.report_generator import load_audit_csv
-from src.escalation.escalation_pipeline import get_pending_alerts
 
 # ── Page config ───────────────────────────────────────────────────────────────
 st.set_page_config(
@@ -37,6 +36,10 @@ st.set_page_config(
 st_autorefresh(interval=3000, key="refresh")
 
 init_db()
+if not get_all_events(limit=1):
+    from src.demo_data import generate_demo_events
+
+    generate_demo_events()
 
 # ── Sidebar ────────────────────────────────────────────────────────────────────
 with st.sidebar:
@@ -92,47 +95,27 @@ if view == "📹 Live Feed Monitor":
     st.header("📹 Live Feed Monitor")
     st.caption("Compliance status indicators updated every 3 seconds")
 
-    # Check for pending real-time alerts
-    pending_alerts = get_pending_alerts()
+    # SQLite is shared by the detector and dashboard processes. Track IDs in
+    # this browser session so newly persisted high-risk events appear once.
+    persisted_alerts = get_all_events(severity_filter=["HIGH", "CRITICAL"], limit=100)
+    if "seen_alert_ids" not in st.session_state:
+        st.session_state.seen_alert_ids = {e["event_id"] for e in persisted_alerts}
+    seen_alert_ids = st.session_state.seen_alert_ids
+    pending_alerts = [
+        e for e in reversed(persisted_alerts) if e["event_id"] not in seen_alert_ids
+    ]
+    seen_alert_ids.update(e["event_id"] for e in pending_alerts)
     for alert in pending_alerts:
-        color = alert.get("color", "#ef4444")
         sev = alert.get("severity", "HIGH")
         behavior = alert.get("behavior_class", "Violation")
         clip = alert.get("clip_id", "")
         zone = alert.get("zone", "Zone-1")
 
-        if sev in ("HIGH", "CRITICAL"):
-            # Animated alert banner
-            st.markdown(
-                f"""
-                <div style="
-                    background:{color}22;
-                    border:2px solid {color};
-                    border-radius:8px;
-                    padding:16px;
-                    margin:8px 0;
-                    animation: pulse 1s infinite;
-                ">
-                    <h3 style="color:{color}; margin:0">
-                        ⚠️ {sev} ALERT — {behavior}
-                    </h3>
-                    <p style="margin:4px 0">
-                        Clip: <b>{clip}</b> | Zone: <b>{zone}</b>
-                    </p>
-                    <p style="margin:4px 0; color:#888">
-                        {alert.get("event_description", "")[:200]}
-                    </p>
-                </div>
-                <style>
-                @keyframes pulse {{
-                    0% {{ opacity: 1; }}
-                    50% {{ opacity: 0.6; }}
-                    100% {{ opacity: 1; }}
-                }}
-                </style>
-                """,
-                unsafe_allow_html=True,
-            )
+        message = (
+            f"{sev}: {behavior} | Clip: {clip} | Zone: {zone}\n\n"
+            f"{alert.get('event_description', '')[:200]}"
+        )
+        st.error(message) if sev == "CRITICAL" else st.warning(message)
 
     # Latest clip viewer
     clips_path = Path(clips_dir)
@@ -174,28 +157,14 @@ if view == "📹 Live Feed Monitor":
         else:
             latest = events[0]
             sev = latest.get("severity", "LOW")
-            color = SEVERITY_COLORS.get(sev, "#888")
-            st.markdown(
-                f'<div style="background:{color}22; border:2px solid {color}; '
-                f'border-radius:8px; padding:12px; text-align:center;">'
-                f'<h2 style="color:{color}">{sev}</h2>'
-                f"<p>{latest['behavior_class']}</p>"
-                f'<p style="font-size:12px; color:#888">{latest["timestamp"][:19]}</p>'
-                f"</div>",
-                unsafe_allow_html=True,
-            )
+            st.metric("Latest severity", sev)
+            st.write(latest["behavior_class"])
+            st.caption(latest["timestamp"][:19])
             st.divider()
             st.caption("Recent violations:")
             for e in events[:5]:
-                c = SEVERITY_COLORS.get(e["severity"], "#888")
-                st.markdown(
-                    f'<p style="font-size:13px">'
-                    f'<span style="color:{c}">●</span> '
-                    f"<b>{e['behavior_class']}</b><br>"
-                    f'<span style="color:#888; font-size:11px">{e["clip_id"]} · {e["timestamp"][11:19]}</span>'
-                    f"</p>",
-                    unsafe_allow_html=True,
-                )
+                st.write(f"{e['severity']}: {e['behavior_class']}")
+                st.caption(f"{e['clip_id']} | {e['timestamp'][11:19]}")
 
     # Recent violation frames
     st.divider()
@@ -247,7 +216,6 @@ elif view == "🚨 Alert Timeline":
         # Timeline stream
         for event in events:
             sev = event.get("severity", "LOW")
-            color = SEVERITY_COLORS.get(sev, "#888")
             ts = event.get("timestamp", "")[:19].replace("T", " ")
             behavior = event.get("behavior_class", "")
             clip = event.get("clip_id", "")
@@ -258,22 +226,12 @@ elif view == "🚨 Alert Timeline":
             rule_ref = event.get("policy_rule_ref", "")
 
             with st.container():
-                st.markdown(
-                    f"""
-                    <div style="border-left: 4px solid {color}; padding: 8px 12px; margin: 6px 0; background: {color}11; border-radius: 0 6px 6px 0;">
-                        <div style="display:flex; justify-content:space-between; align-items:center">
-                            <span style="color:{color}; font-weight:bold; font-size:14px">⬤ {sev}</span>
-                            <span style="color:#888; font-size:12px">{ts}</span>
-                        </div>
-                        <b style="font-size:15px">{behavior}</b><br>
-                        <span style="color:#888; font-size:12px">
-                            {clip} · {zone} · {rule_ref} · conf {conf:.0%} · {esc}
-                        </span><br>
-                        <span style="font-size:13px">{desc}</span>
-                    </div>
-                    """,
-                    unsafe_allow_html=True,
-                )
+                header, timestamp_col = st.columns([4, 1])
+                header.markdown(f"**{sev}: {behavior}**")
+                timestamp_col.caption(ts)
+                st.caption(f"{clip} | {zone} | {rule_ref} | conf {conf:.0%} | {esc}")
+                st.write(desc)
+                st.divider()
 
 
 # ── View C — Historical Log & Export ─────────────────────────────────────────

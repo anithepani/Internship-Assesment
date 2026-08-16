@@ -1,7 +1,9 @@
 # Factory Compliance & Alert Escalation System
 > **KMP-OHS-POL-001** | Intern Assessment Submission
 
-End-to-end automated factory safety compliance system: video ingestion → behavioral violation detection → severity classification → escalation routing → audit reports → live dashboard.
+Factory safety compliance prototype: video ingestion → candidate violation detection → severity classification → escalation routing → audit reports → operations dashboard.
+
+> This is a decision-support prototype, not a certified safety system. Detections require human review before operational action. The hosted dashboard uses clearly labeled synthetic scenarios; full video inference is optional and runs locally.
 
 ---
 
@@ -18,10 +20,7 @@ source venv/bin/activate        # Windows: venv\Scripts\activate
 # 3. Install dependencies
 pip install -r requirements.txt
 
-# 4. Run demo mode (no videos needed — synthetic events)
-python main.py --mode demo
-
-# 5. Launch dashboard
+# 4. Launch dashboard (seeds synthetic events when empty)
 python main.py --mode dashboard
 # Open http://localhost:8501
 ```
@@ -79,12 +78,10 @@ python main.py --mode full
             │      │
             ▼      ▼
   ┌──────────┐  ┌──────────────────┐
-  │ Module 4 │  │  Alert Queue     │
-  │ Reports  │  │  (in-process     │
-  │ JSON/CSV │  │   pub/sub)       │
-  │ SQLite   │  └──────────┬───────┘
-  └──────────┘             │
-                            ▼
+  │ Module 4: Durable event store  │
+  │ JSON / CSV / SQLite            │
+  └──────────────┬─────────────────┘
+                 ▼
               ┌─────────────────────────┐
               │  Module 5: Dashboard    │
               │  View A: Live Feed      │
@@ -102,7 +99,7 @@ python main.py --mode full
 | 1 — Detection Engine | `src/detection/detection_engine.py` | Frame-by-frame violation detection (YOLOv8 + CLIP zero-shot) |
 | 1 — Policy Parser | `src/detection/policy_parser.py` | Extracts compliance rules from PDF via LLM |
 | 2 — Severity Matrix | `src/severity/severity_matrix.py` | Assigns LOW/MED/HIGH/CRIT to each violation |
-| 3 — Escalation Pipeline | `src/escalation/escalation_pipeline.py` | Routes events to DB log and/or real-time alert |
+| 3 — Escalation Pipeline | `src/escalation/escalation_pipeline.py` | Routes events to durable storage and high-risk notification records |
 | 4 — Report Generator | `src/reports/report_generator.py` | Writes JSON, CSV, and SQLite records |
 | 4 — Database | `src/reports/database.py` | SQLite ORM via SQLAlchemy |
 | 5 — Dashboard | `src/dashboard/app.py` | Streamlit GUI (live feed, alert stream, export) |
@@ -111,7 +108,7 @@ python main.py --mode full
 
 ## Policy Parsing Approach
 
-Rules are extracted from `compliance_policy.pdf` (KMP-OHS-POL-001) using **Anthropic Claude** (claude-sonnet-4-20250514) via the Anthropic API. The parser sends the full PDF text and asks Claude to extract structured rule objects — behavior class, observable indicator, hazard context, and severity.
+Rules can be extracted from `compliance_policy.pdf` using the Anthropic API. The parser sends PDF text and requests structured rule objects: behavior class, observable indicator, hazard context, and severity.
 
 A **static fallback** (`config/policy_rules.py`) is pre-populated from manual review of the policy document so the system works without API access.
 
@@ -136,17 +133,16 @@ Derived from the policy document's language and callout boxes:
 
 **Primary (with dataset model):** YOLOv8 fine-tuned on the Kaggle factory dataset. Class labels map directly to the 4 policy compliance categories.
 
-**Primary (without fine-tuned model):** YOLOv8n (COCO pre-trained) + heuristic rule engine. COCO classes (person, truck, etc.) are mapped to compliance classes via spatial reasoning and label proximity.
+**Without fine-tuned weights:** YOLOv8n (COCO pre-trained) provides limited person/panel candidate heuristics. COCO numeric class IDs are never interpreted as the four compliance classes, and ordinary cars or trucks are not treated as forklift overload evidence.
 
 **Fallback:** OpenAI CLIP zero-shot classification. Frame is classified against natural-language descriptions of each unsafe behavior derived from the policy's observable indicators.
-
-**Optional (ambiguous cases):** Anthropic Vision API for borderline detections (e.g., uncertain block count on forklift).
 
 **Known limitations:**
 - COCO-pretrained YOLO cannot distinguish green vs. red-black safety vests → Unauthorized Intervention recall is lower without fine-tuning
 - Block counting for forklift overload requires fine-tuned model or CLIP
 - Panel cover state detection works best with fine-tuned model
 - CLIP zero-shot runs ~3-5 fps on CPU; use GPU for real-time performance
+- No production precision/recall claim is made until a labeled holdout set is evaluated
 
 ---
 
@@ -169,6 +165,7 @@ factory-compliance-system/
 ├── README.md
 ├── main.py                         # Entry point
 ├── requirements.txt
+├── requirements-ml.txt              # Optional local video/model dependencies
 ├── compliance_policy.pdf           # KMP-OHS-POL-001 (copy here)
 ├── config/
 │   └── policy_rules.py             # Extracted compliance rules (static fallback)
@@ -224,3 +221,36 @@ python main.py --mode detect --clips /path/to/clips --weights models/factory_bes
 python main.py --mode full           # detect + launch dashboard
 python main.py --mode setup-kaggle   # Download Kaggle dataset
 ```
+
+## Testing
+
+```bash
+pip install -r requirements-dev.txt
+pytest -q
+```
+
+The regression suite verifies model routing, safe-label handling, COCO vehicle behavior, durable cross-process events, and synthetic demo data. GitHub Actions runs the suite on pull requests.
+
+## Deployment
+
+The Streamlit dashboard is free-tier friendly because `requirements.txt` excludes the heavy video/model stack. Deploy `src/dashboard/app.py` on Streamlit Community Cloud. It creates an ephemeral SQLite database and seeds synthetic events when empty.
+
+[![Deploy on Streamlit](https://static.streamlit.io/badges/streamlit_badge_black_white.svg)](https://share.streamlit.io/deploy?repository=anithepani%2FInternship-Assesment&branch=master&mainModule=src%2Fdashboard%2Fapp.py)
+
+Deployment settings:
+
+| Setting | Value |
+|---|---|
+| Repository | `anithepani/Internship-Assesment` |
+| Branch | `master` |
+| Main file | `src/dashboard/app.py` |
+| Python | `3.11` |
+
+For local video inference, install `requirements-ml.txt` and provide custom weights where available:
+
+```bash
+pip install -r requirements-ml.txt
+python main.py --mode detect --weights models/factory_best.pt
+```
+
+Free hosting may reset SQLite whenever the container restarts. That is acceptable for the synthetic portfolio demo and unsuitable for production audit retention.
